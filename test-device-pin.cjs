@@ -36,7 +36,7 @@ const server = createServer((req,res) => {
       await page.waitForFunction(()=>!document.getElementById('pwOk').disabled,{timeout:15000});
     }
     const open=()=>page.locator('#settingsPanel.open').waitFor({timeout:15000});
-    const closed=()=>page.locator('#settingsPanel:not(.open)').waitFor({timeout:15000});
+    const closed=()=>page.locator('#settingsPanel:not(.open)').waitFor({state:'attached',timeout:15000});
     await go();await clickAdmin();await expectText('#pinTitle','PIN 등록');
     await submit(undefined,pinA,pinB);await expectText('#pinStatus','일치하지 않습니다');
     assert.equal(await page.evaluate(k=>localStorage.getItem(k),key),null);
@@ -53,7 +53,7 @@ const server = createServer((req,res) => {
     await submit(pinA);await open();assert.equal(await page.locator('#bellVol').inputValue(),'48');
     done.push('reload and original saved volume preserved; invalid PIN rejected');
     await page.locator('#pinChange').click();await expectText('#pinTitle','PIN 변경');await submit(pinA,pinB,pinB);
-    await page.locator('#unlockModal:not(.show)').waitFor();await closed();
+    await page.locator('#unlockModal:not(.show)').waitFor({state:'attached'});await closed();
     await clickAdmin();await submit(pinA);await expectText('#pinStatus','올바르지 않습니다');
     await submit(pinB);await open();assert.equal(await page.locator('#bellVol').inputValue(),'48');
     done.push('PIN change rejects old PIN, new PIN works');
