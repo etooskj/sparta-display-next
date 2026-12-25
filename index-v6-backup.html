@@ -281,6 +281,12 @@ select{background:#20232c;color:#fff;border:1px solid var(--stroke);border-radiu
   box-shadow:0 24px 80px rgba(0,0,0,.45);
 }
 .modalCard h3{margin:0 0 8px}
+#unlockModal .modalCard{max-height:90vh;overflow:auto}
+#unlockModal label{display:block;margin-top:12px;font-size:14px;font-weight:700;color:#333}
+#unlockModal input{margin-top:6px}
+#unlockModal [hidden]{display:none!important}
+#unlockModal #pinStatus{min-height:1.3em;color:#9b2525;margin-top:12px}
+#unlockModal button:disabled{opacity:.6;cursor:wait}
 .modalCard p{margin:0;color:#555;line-height:1.5}
 .modalCard input{width:100%;height:44px;margin-top:12px;border:1px solid #ccc;border-radius:12px;padding:0 12px;font-size:16px}
 .modalActions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
@@ -486,14 +492,23 @@ select{background:#20232c;color:#fff;border:1px solid var(--stroke);border-radiu
     <button id="voiceTest" class="btn">🗣 음성 테스트</button>
     <button id="saveSettings" class="btn">💾 설정 저장</button>
     <button id="resetSettings" class="btn">↺ 기본값 복원</button>
+    <button id="pinChange" class="btn">🔑 이 TV 관리자 PIN 변경</button>
   </div>
 </div>
 
 <div id="unlockModal">
   <div class="modalCard">
-    <h3>관리자 잠금 해제</h3>
-    <p>관리자 비밀번호를 입력해 주세요.</p>
-    <input id="pwInput" type="password" autocomplete="off">
+    <h3 id="pinTitle">관리자 잠금 해제</h3>
+    <p id="pinHelp">이 TV에 등록된 관리자 PIN을 입력해 주세요.</p>
+    <label id="pinCurrentLabel" for="pwInput">현재 PIN</label>
+    <input id="pwInput" type="password" inputmode="numeric" maxlength="12" autocomplete="off">
+    <div id="pinNewFields" hidden>
+      <label for="newPinInput">새 PIN (8~12자리 숫자)</label>
+      <input id="newPinInput" type="password" inputmode="numeric" maxlength="12" autocomplete="new-password">
+      <label for="confirmPinInput">새 PIN 다시 입력</label>
+      <input id="confirmPinInput" type="password" inputmode="numeric" maxlength="12" autocomplete="new-password">
+    </div>
+    <p id="pinStatus" role="status" aria-live="polite"></p>
     <div class="modalActions">
       <button id="pwCancel" class="secondary">취소</button>
       <button id="pwOk" class="primary">확인</button>
@@ -526,7 +541,7 @@ select{background:#20232c;color:#fff;border:1px solid var(--stroke);border-radiu
 </div>
 <script>
 const VERSION = "5.0";
-const ADMIN_PASSWORD = "sam1101!";
+// Administrator PIN is configured locally on each TV; no shared default.
 
 const schedule = [
   {key:"open0",start:"06:00",end:"08:00",type:"open",label:"OPEN",info:"자율 입실/준비"},
@@ -812,21 +827,151 @@ function tick(){
   }
 }
 
-function openAdmin(){
-  if(adminUnlocked){$("settingsPanel").classList.add("open");return}
-  $("unlockModal").classList.add("show");$("pwInput").value="";setTimeout(()=>$("pwInput").focus(),80);
-}
-function unlockAdmin(){
-  if($("pwInput").value===ADMIN_PASSWORD){
-    adminUnlocked=true;$("unlockModal").classList.remove("show");$("settingsPanel").classList.add("open");$("adminBtn").textContent="🔓 관리자 설정";toast("관리자 잠금이 해제되었습니다.");
-  }else toast("비밀번호가 올바르지 않습니다.");
-}
+// Per-device UI lock. No default PIN or plaintext PIN in source/storage.
+// This is a local convenience lock, not server-side authorization.
+const DEVICE_PIN_KEY = "jjun:sparta-display-next:device-pin:v1";
+const PIN_KDF_ITERATIONS = 600000;
+const PIN_MAX_FAILURES = 5;
+const PIN_LOCK_MS = 60000;
+let pinMode = "unlock";
+let pinBusy = false;
+let adminTimer = 0;
 
+function toHex(bytes){return Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("")}
+function fromHex(hex){return Uint8Array.from(hex.match(/../g),b=>parseInt(b,16))}
+function loadDevicePin(){
+  const raw=localStorage.getItem(DEVICE_PIN_KEY);
+  if(raw===null)return null;
+  const r=JSON.parse(raw);
+  if(!r || r.v!==1 || r.iterations!==PIN_KDF_ITERATIONS ||
+     !/^[0-9a-f]{32}$/.test(r.salt) || !/^[0-9a-f]{64}$/.test(r.digest) ||
+     !Number.isInteger(r.failures) || r.failures<0 ||
+     !Number.isFinite(r.lockedUntil) || r.lockedUntil<0)throw new Error("Invalid local PIN data");
+  return r;
+}
+function saveDevicePin(record){
+  const raw=JSON.stringify(record);
+  localStorage.setItem(DEVICE_PIN_KEY,raw);
+  if(localStorage.getItem(DEVICE_PIN_KEY)!==raw)throw new Error("Cannot store PIN");
+}
+function validNewPin(pin){
+  return /^[0-9]{8,12}$/.test(pin) && !/^([0-9])\1+$/.test(pin) &&
+    !"01234567890123456789".includes(pin) && !"98765432109876543210".includes(pin);
+}
+async function derivePin(pin,salt,iterations){
+  if(!globalThis.crypto?.subtle)throw new Error("Secure browser crypto unavailable");
+  const material=await crypto.subtle.importKey("raw",new TextEncoder().encode(pin),"PBKDF2",false,["deriveBits"]);
+  const bits=await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt,iterations},material,256);
+  return toHex(new Uint8Array(bits));
+}
+async function makeDevicePin(pin){
+  if(!validNewPin(pin))throw new Error("Invalid PIN");
+  const salt=crypto.getRandomValues(new Uint8Array(16));
+  return {v:1,iterations:PIN_KDF_ITERATIONS,salt:toHex(salt),
+    digest:await derivePin(pin,salt,PIN_KDF_ITERATIONS),failures:0,lockedUntil:0};
+}
+function matchesDigest(a,b){
+  let diff=a.length^b.length;
+  for(let i=0;i<Math.max(a.length,b.length);i++)diff|=(a.charCodeAt(i)||0)^(b.charCodeAt(i)||0);
+  return diff===0;
+}
+async function verifyExistingPin(pin,record){
+  if(!record)return {ok:false,message:"등록된 PIN이 없습니다."};
+  const remaining=record.lockedUntil-Date.now();
+  if(remaining>0)return {ok:false,message:Math.ceil(remaining/1000)+"초 후 다시 시도해 주세요."};
+  const ok=/^[0-9]{8,12}$/.test(pin) &&
+    matchesDigest(await derivePin(pin,fromHex(record.salt),record.iterations),record.digest);
+  const latest=loadDevicePin();
+  if(!latest || latest.salt!==record.salt || latest.digest!==record.digest)return {ok:false,message:"PIN이 변경되었습니다. 다시 시도해 주세요."};
+  const failures=ok?0:((latest.lockedUntil>0?0:latest.failures)+1);
+  const lockedUntil=!ok&&failures>=PIN_MAX_FAILURES?Date.now()+PIN_LOCK_MS:0;
+  saveDevicePin({...latest,failures,lockedUntil});
+  return {ok,message:ok?"":(lockedUntil?"5회 오류로 1분간 잠겼습니다.":"PIN이 올바르지 않습니다.")};
+}
+function setPinStatus(message){$("pinStatus").textContent=message}
+function clearPinInputs(){for(const id of ["pwInput","newPinInput","confirmPinInput"])$(id).value=""}
+function setPinBusy(busy){
+  pinBusy=busy;$("pwOk").disabled=busy;$("pwCancel").disabled=busy;
+  for(const id of ["pwInput","newPinInput","confirmPinInput"])$(id).disabled=busy;
+}
+function closeAdmin(){
+  clearTimeout(adminTimer);adminUnlocked=false;
+  $("settingsPanel").classList.remove("open");$("adminBtn").textContent="🔒 관리자 잠금";
+}
+function resetAdminTimer(){
+  clearTimeout(adminTimer);
+  if(adminUnlocked)adminTimer=setTimeout(()=>{
+    if(pinBusy){resetAdminTimer();return}
+    $("unlockModal").classList.remove("show");clearPinInputs();closeAdmin();
+    toast("관리자 설정이 자동 잠겼습니다.");
+  },5*60*1000);
+}
+function showPinModal(mode){
+  pinMode=mode;clearPinInputs();setPinStatus("");setPinBusy(false);
+  $("pinTitle").textContent=mode==="enroll"?"이 TV 관리자 PIN 등록":mode==="change"?"이 TV 관리자 PIN 변경":"관리자 잠금 해제";
+  $("pinHelp").textContent=mode==="enroll"?"원장님 또는 지정 관리자가 이 TV에서 최초 한 번 PIN을 설정해 주세요. 기존 공용 비밀번호는 사용하지 않습니다.":mode==="change"?"현재 PIN과 새 PIN을 입력해 주세요. 변경 후에는 새 PIN으로 잠금을 해제합니다.":"이 TV에 등록된 8~12자리 PIN을 입력해 주세요.";
+  $("pinCurrentLabel").hidden=mode==="enroll";$("pwInput").hidden=mode==="enroll";
+  $("pinNewFields").hidden=mode==="unlock";
+  $("pwOk").textContent=mode==="unlock"?"잠금 해제":mode==="change"?"PIN 변경":"PIN 등록";
+  $("unlockModal").classList.add("show");
+  setTimeout(()=>$(mode==="enroll"?"newPinInput":"pwInput").focus(),80);
+}
+function openAdmin(){
+  if(pinBusy)return;
+  if(adminUnlocked){$("settingsPanel").classList.add("open");resetAdminTimer();return}
+  try{
+    if(!globalThis.crypto?.subtle)throw new Error("Crypto unavailable");
+    showPinModal(loadDevicePin()?"unlock":"enroll");
+  }catch(e){toast("이 브라우저의 PIN 저장 또는 보안 기능을 확인해 주세요. 관리자 설정은 잠금 상태입니다.")}
+}
+function unlockSuccessful(){
+  adminUnlocked=true;$("unlockModal").classList.remove("show");clearPinInputs();
+  $("settingsPanel").classList.add("open");$("adminBtn").textContent="🔓 관리자 설정";
+  resetAdminTimer();toast("관리자 잠금이 해제되었습니다.");
+}
+async function submitDevicePin(){
+  if(pinBusy)return;
+  // Capture only in local variables; never transmit or store raw PIN.
+  const mode=pinMode,current=$("pwInput").value,next=$("newPinInput").value,confirm=$("confirmPinInput").value;
+  setPinBusy(true);setPinStatus("");
+  try{
+    let record=loadDevicePin();
+    if(mode==="enroll"&&record){showPinModal("unlock");setPinStatus("이미 PIN이 등록되었습니다.");return}
+    if(mode==="change"&&!adminUnlocked){$("unlockModal").classList.remove("show");return}
+    if(mode!=="unlock"){
+      if(!validNewPin(next)){setPinStatus("연속·반복 숫자를 제외한 8~12자리 숫자를 입력해 주세요.");return}
+      if(next!==confirm){setPinStatus("새 PIN 확인이 일치하지 않습니다.");return}
+      if(mode==="change"&&current===next){setPinStatus("현재 PIN과 다른 새 PIN을 입력해 주세요.");return}
+    }
+    if(mode!=="enroll"){
+      const verified=await verifyExistingPin(current,record);
+      if(!verified.ok){setPinStatus(verified.message);return}
+    }
+    if(mode!=="unlock"){
+      // Prevent a stale first-setup modal from overwriting a PIN configured in another tab.
+      if(mode==="enroll"&&loadDevicePin()){showPinModal("unlock");setPinStatus("다른 창에서 PIN이 설정되었습니다.");return}
+      const candidate=await makeDevicePin(next);
+      const latest=loadDevicePin();
+      if(mode==="enroll"&&latest){showPinModal("unlock");setPinStatus("다른 창에서 PIN이 설정되었습니다.");return}
+      if(mode==="change"&&(!latest||latest.salt!==record.salt||latest.digest!==record.digest)){setPinStatus("PIN이 변경되었습니다. 다시 시도해 주세요.");return}
+      saveDevicePin(candidate);
+    }
+    if(mode==="change"){
+      clearPinInputs();$("unlockModal").classList.remove("show");closeAdmin();
+      toast("PIN을 변경했습니다. 새 PIN으로 다시 잠금 해제해 주세요.");
+    }else unlockSuccessful();
+  }catch(e){setPinStatus("PIN 확인 또는 저장에 실패했습니다. 관리자에게 문의해 주세요.")}
+  finally{clearPinInputs();setPinBusy(false);if($("unlockModal").classList.contains("show"))$(pinMode==="enroll"?"newPinInput":"pwInput").focus()}
+}
 $("adminBtn").addEventListener("click",openAdmin);
-$("settingsClose").addEventListener("click",()=>{$("settingsPanel").classList.remove("open");adminUnlocked=false;$("adminBtn").textContent="🔒 관리자 잠금"});
-$("pwOk").addEventListener("click",unlockAdmin);
-$("pwCancel").addEventListener("click",()=>$("unlockModal").classList.remove("show"));
-$("pwInput").addEventListener("keydown",e=>{if(e.key==="Enter")unlockAdmin()});
+$("settingsClose").addEventListener("click",closeAdmin);
+$("settingsPanel").addEventListener("pointerdown",()=>{if(adminUnlocked)resetAdminTimer()});
+$("settingsPanel").addEventListener("keydown",()=>{if(adminUnlocked)resetAdminTimer()});
+$("pinChange").addEventListener("click",()=>{if(adminUnlocked&&!pinBusy)showPinModal("change")});
+$("pwOk").addEventListener("click",submitDevicePin);
+$("pwCancel").addEventListener("click",()=>{if(!pinBusy){$("unlockModal").classList.remove("show");clearPinInputs()}});
+for(const id of ["pwInput","newPinInput","confirmPinInput"])$(id).addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();submitDevicePin()}});
+window.addEventListener("storage",e=>{if(e.key===DEVICE_PIN_KEY && adminUnlocked && !pinBusy){closeAdmin();$("unlockModal").classList.remove("show");clearPinInputs()}});
 
 $("fullBtn").addEventListener("click",async()=>{try{if(!document.fullscreenElement)await document.documentElement.requestFullscreen();else await document.exitFullscreen()}catch(e){}});
 $("themeBtn").addEventListener("click",()=>{settings.theme=settings.theme==="light"?"dark":"light";applySettingsUI();persistSettings()});
